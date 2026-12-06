@@ -148,8 +148,10 @@ void mg::init_config() {
         "Enhancements",
         "Changes to how the game looks that a console doesn't make, none of them to how it plays: the sun's lens flare "
         "fades out as the sun nears an edge of the screen and is gone at the edge, where the game takes it away at once "
-        "while the sun is still in sight, and the black round the "
-        "iris between screens is solid, where a faint line of the picture showed through it beside Koopa Park's shell. "
+        "while the sun is still in sight, the black round the "
+        "iris between screens is solid, where a faint line of the picture showed through it beside Koopa Park's shell, "
+        "and the ball far off is round, drawn as the game's own picture of it, where the game draws a dot two pixels "
+        "wide and one high that a high resolution shows as a white bar. "
         "<recomp-color primary>Original</recomp-color> draws it all as a console does.",
         {{Enhancements::Original, "Original"}, {Enhancements::On, "On"}},
         Enhancements::On
