@@ -2,7 +2,8 @@
 // the ball, its shadow, its trail, the ring of stars around the cup and the flare's circles go on into the wide
 // picture's sides with the course, rather than being cut along a vertical line at the 4:3 frame's side. And the ball's
 // sprites and the flare's circles where the game works them out, to a quarter of a pixel, not the whole pixel it
-// truncates them to (the last two paragraphs).
+// truncates them to (the last two paragraphs). With the General tab's Enhancements On, the ball far off, which the game
+// draws as a dot of colour two pixels wide and one high, round, as its own sprite of the ball (round_dots()).
 //
 // Up close (the view of the cup the game cuts to as a putt reaches it, with no HUD) the ball is not a model: it is
 // texture rectangles drawn where the game works out the ball is on the screen, a sprite of the ball, of its shadow and
@@ -434,6 +435,85 @@ void place_flare(uint32_t start, uint32_t end) {
     }
 }
 
+// With Enhancements On, the far ball drawn round, as the game's own sprite of the ball, rather than as its dot of
+// colour: a rectangle two pixels wide and one high that samples no texture (G_CC_PRIMITIVE, the ball's colour in the
+// G_SETPRIMCOLOR before it), which a high resolution shows as a hard white bar. Each such rectangle in the list, no
+// more than DOT_MAX wide, is made as tall as it is wide about its middle and drawn from the tile the game draws the ball's
+// sprite from up close (tile 1, its 32x32 I8 picture of the ball, which the game loads into TMEM before the dot
+// whether it draws the sprite or not), whole, with the sprite's combiner (the colour times the texture); the
+// G_SETCOMBINE before it is changed to that. Only when the list set that tile to that picture before the dot, so a list
+// that draws something else (the intro's ball, overlay 7's) is left as it is. Its shadow, a rectangle of a round
+// texture already, and the sprite up close are left as they are. Done before nudge_all() and widen_all(), which move
+// and widen it as any of the ball's sprites.
+constexpr uint32_t G_SETCOMBINE = 0xFC;
+constexpr uint32_t CC_PRIMITIVE_W0 = 0xFCFFFFFF, CC_PRIMITIVE_W1 = 0xFFFDF6FB;     // G_CC_PRIMITIVE, both cycles
+constexpr uint32_t CC_MODULATE_PRIM_W0 = 0xFC119623, CC_MODULATE_PRIM_W1 = 0xFF2FFFFF; // G_CC_MODULATEIA_PRIM, both cycles
+constexpr uint32_t BALL_TILE = 1;
+constexpr int BALL_TEXELS = 32;
+constexpr int DOT_MAX = 4 * 4; // quarter pixels
+
+void round_dots(uint32_t start, uint32_t end) {
+    if (end <= start || (end - start) / 8 > MAX_COMMANDS || (start & 7) != 0) {
+        return;
+    }
+    bool ball_format = false, ball_size = false;
+    uint32_t combine = 0, changed = 0;
+    for (uint32_t addr = start; addr + 8 <= end; addr += 8) {
+        uint32_t w0 = rd_w(addr), w1 = rd_w(addr + 4);
+        switch (w0 >> 24) {
+            case G_SETTILE:
+                if (((w1 >> 24) & 7) == BALL_TILE) {
+                    // I (intensity, its alpha too), 8 bits a texel, a line of 32.
+                    ball_format = ((w0 >> 21) & 7) == 4 && ((w0 >> 19) & 3) == 1 && ((w0 >> 9) & 0x1FF) == BALL_TEXELS / 8;
+                }
+                break;
+            case G_SETTILESIZE:
+                if (((w1 >> 24) & 7) == BALL_TILE) {
+                    uint32_t last = (BALL_TEXELS - 1) * 4;
+                    ball_size = (w0 & 0xFFFFFF) == 0 && (w1 & 0xFFFFFF) == ((last << 12) | last);
+                }
+                break;
+            case G_SETCOMBINE:
+                combine = addr;
+                break;
+            case G_TEXRECT: {
+                if (addr + 24 > end || (rd_w(addr + 8) >> 24) != G_RDPHALF_1 || (rd_w(addr + 16) >> 24) != G_RDPHALF_2) {
+                    break;
+                }
+                uint32_t dot = addr;
+                addr += 16;
+                int ulx = int((w1 >> 12) & 0xFFF), uly = int(w1 & 0xFFF);
+                int lrx = int((w0 >> 12) & 0xFFF), lry = int(w0 & 0xFFF);
+                int w = lrx - ulx, h = lry - uly;
+                if (!ball_format || !ball_size || combine == 0 || w <= 0 || w > DOT_MAX || h <= 0 || h >= w) {
+                    break;
+                }
+                // Under G_CC_PRIMITIVE, or one this changed for a dot before (two dots after one G_SETCOMBINE): the
+                // sprite up close is drawn with the game's own G_CC_MODULATEIA_PRIM, and is left as it is.
+                bool primitive = rd_w(combine) == CC_PRIMITIVE_W0 && rd_w(combine + 4) == CC_PRIMITIVE_W1;
+                if (!primitive && combine != changed) {
+                    break;
+                }
+                // As tall as it is wide, about its middle down (to the quarter pixel; a half left over goes below).
+                int top = uly - (w - h) / 2, bottom = top + w;
+                if (top < 0 || bottom > SCREEN_HEIGHT) {
+                    break;
+                }
+                wr_w(combine, CC_MODULATE_PRIM_W0);
+                wr_w(combine + 4, CC_MODULATE_PRIM_W1);
+                changed = combine;
+                wr_w(dot, (w0 & 0xFF000000) | (uint32_t(lrx) << 12) | uint32_t(bottom));
+                wr_w(dot + 4, (BALL_TILE << 24) | (uint32_t(ulx) << 12) | uint32_t(top));
+                // The whole picture from its first texel (s10.5), stepped across the rectangle's width (s5.10).
+                uint32_t step = uint32_t(BALL_TEXELS * 4 * 1024 / w);
+                wr_w(dot + 12, 0);
+                wr_w(dot + 20, (step << 16) | step);
+                break;
+            }
+        }
+    }
+}
+
 // Each rectangle cut at a side is put back to the texels of its tile, or with sprite_texels not 0, of the sprite it
 // draws in a tile that holds several side by side: sprite_texels wide from sprite_uls.
 void widen_all(uint32_t start, uint32_t end, int cut_dx, bool always, int sprite_uls = 0, int sprite_texels = 0) {
@@ -547,6 +627,9 @@ extern "C" void mg_ball_end(uint8_t* rdram, uint32_t head) {
     g_rdram = rdram;
     uint32_t end = rd_w(head);
     place_flare(g_start, end);
+    if (mg::enhancements()) {
+        round_dots(g_start, end);
+    }
     nudge_all(g_start, end);
     widen_all(g_start, end, 0, false);
 }
