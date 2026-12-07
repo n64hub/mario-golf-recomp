@@ -84,6 +84,7 @@
 
 #define F3DEX_GBI_2
 #include "rt64_extended_gbi.h"
+#include "mg.h"
 
 bool mg_aspect_expand();
 
@@ -354,28 +355,16 @@ bool strip_of_rows(uint32_t addr) {
            ((g_timg0 >> 19) & 3) == 2 && ((g_timg0 & 0xFFF) + 1) * 2 * 4 <= 4096 && ult >= BORDER_TOP;
 }
 
-// The sky reaching past the screen's top: the G_VTX at addr pointed at a copy of its vertices with the near
-// edge (0, 3 and 4) moved on along its plane, away from the far one (1, 2, and 4's between them). Left as it is unless
-// the ten are laid out as the game draws them.
-void sky(uint32_t addr) {
-    uint32_t from = 0x80000000u | (rd_w(addr + 4) & 0x1FFFFFFF);
-    struct Vertex {
-        int32_t x, y, z, s, t, c[4];
-        uint32_t flag;
-    } v[SKY_COUNT];
-    for (uint32_t i = 0; i < SKY_COUNT; i++) {
-        uint32_t a = rd_w(from + i * VERTEX_BYTES), b = rd_w(from + i * VERTEX_BYTES + 4);
-        uint32_t c = rd_w(from + i * VERTEX_BYTES + 8), d = rd_w(from + i * VERTEX_BYTES + 12);
-        v[i] = { int16_t(a >> 16), int16_t(a), int16_t(b >> 16), int16_t(c >> 16), int16_t(c),
-                 { int32_t(d >> 24), int32_t((d >> 16) & 0xFF), int32_t((d >> 8) & 0xFF), int32_t(d & 0xFF) },
-                 b & 0xFFFF };
-    }
-    const Vertex &n0 = v[0], &n3 = v[3], &n4 = v[4], &f1 = v[1], &f2 = v[2];
+// The sky's ten vertices with its near edge (0, 3 and 4) moved on along its plane, away from the far one (1, 2, and
+// 4's between them), so it reaches past the screen's top. False, and v left as it is, unless the ten are laid out as
+// the game draws them.
+bool reach(mg::SkyVertex* v) {
+    const mg::SkyVertex &n0 = v[0], &n3 = v[3], &n4 = v[4], &f1 = v[1], &f2 = v[2];
     if (n0.z != n3.z || n0.z != n4.z || n0.y != n3.y || n0.y != n4.y || f1.z != f2.z || f1.y != f2.y ||
         n0.z <= f1.z || n0.x != f1.x || n3.x != f2.x || n4.x * 2 != n0.x + n3.x) {
-        return;
+        return false;
     }
-    Vertex mid = f1;
+    mg::SkyVertex mid = f1;
     mid.x = (f1.x + f2.x) / 2;
     mid.s = (f1.s + f2.s) / 2;
     mid.t = (f1.t + f2.t) / 2;
@@ -386,30 +375,38 @@ void sky(uint32_t addr) {
         float x = near + (near - far) * SKY_REACH;
         return x < lo ? lo : x > hi ? hi : int32_t(x + (x < 0 ? -0.5f : 0.5f));
     };
-    const Vertex* fars[SKY_COUNT] = {};
-    fars[0] = &f1;
-    fars[3] = &f2;
-    fars[4] = &mid;
+    const mg::SkyVertex fars[3] = { f1, f2, mid };
+    const int nears[3] = { 0, 3, 4 };
+    for (int i = 0; i < 3; i++) {
+        mg::SkyVertex& o = v[nears[i]];
+        const mg::SkyVertex& f = fars[i];
+        o.x = on(o.x, f.x, INT16_MIN, INT16_MAX);
+        o.y = on(o.y, f.y, INT16_MIN, INT16_MAX);
+        o.z = on(o.z, f.z, INT16_MIN, INT16_MAX);
+        o.s = on(o.s, f.s, INT16_MIN, INT16_MAX);
+        o.t = on(o.t, f.t, INT16_MIN, INT16_MAX);
+        for (int k = 0; k < 4; k++) {
+            o.c[k] = on(o.c[k], f.c[k], 0, 255);
+        }
+    }
+    return true;
+}
+
+// The sky reaching past the screen's top: the G_VTX at addr pointed at a copy of its vertices moved by reach(). Left
+// as it is unless the ten are laid out as the game draws them.
+void sky(uint32_t addr) {
+    uint32_t from = 0x80000000u | (rd_w(addr + 4) & 0x1FFFFFFF);
+    mg::SkyVertex v[SKY_COUNT];
+    for (uint32_t i = 0; i < SKY_COUNT; i++) {
+        v[i] = mg::read_sky_vertex(g_rdram, from + i * VERTEX_BYTES);
+    }
+    if (!reach(v)) {
+        return;
+    }
     uint32_t buffer = BUFFER_BASE + BUFFER_SIZE * g_next_buffer;
     g_next_buffer = (g_next_buffer + 1) % BUFFER_COUNT;
     for (uint32_t i = 0; i < SKY_COUNT; i++) {
-        Vertex o = v[i];
-        if (fars[i] != nullptr) {
-            const Vertex& f = *fars[i];
-            o.x = on(o.x, f.x, INT16_MIN, INT16_MAX);
-            o.y = on(o.y, f.y, INT16_MIN, INT16_MAX);
-            o.z = on(o.z, f.z, INT16_MIN, INT16_MAX);
-            o.s = on(o.s, f.s, INT16_MIN, INT16_MAX);
-            o.t = on(o.t, f.t, INT16_MIN, INT16_MAX);
-            for (int k = 0; k < 4; k++) {
-                o.c[k] = on(o.c[k], f.c[k], 0, 255);
-            }
-        }
-        uint32_t out = buffer + i * VERTEX_BYTES;
-        wr_w(out, (uint32_t(uint16_t(o.x)) << 16) | uint16_t(o.y));
-        wr_w(out + 4, (uint32_t(uint16_t(o.z)) << 16) | o.flag);
-        wr_w(out + 8, (uint32_t(uint16_t(o.s)) << 16) | uint16_t(o.t));
-        wr_w(out + 12, (uint32_t(o.c[0]) << 24) | (uint32_t(o.c[1]) << 16) | (uint32_t(o.c[2]) << 8) | uint32_t(o.c[3]));
+        mg::write_sky_vertex(g_rdram, buffer + i * VERTEX_BYTES, v[i]);
     }
     wr_w(addr + 4, buffer & 0x1FFFFFFF);
 }
@@ -719,6 +716,10 @@ void walk(uint32_t list, int depth) {
 bool mg_border_fills(uint8_t* rdram) {
     g_rdram = rdram;
     return mg_aspect_expand() && (loaded(OPENING_OVERLAY) || (loaded(HOLE_OVERLAY) && !loaded(CREDITS_OVERLAY)));
+}
+
+bool mg::reach_sky(uint8_t* rdram, SkyVertex* v) {
+    return mg_border_fills(rdram) && reach(v);
 }
 
 extern "C" void mg_border_fill(uint8_t* rdram, uint32_t list) {
