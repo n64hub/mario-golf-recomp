@@ -1,11 +1,13 @@
 // The settings: RecompFrontend's General, Controls, Graphics, Sound and Mods tabs, with its default bindings. Its own
 // Graphics options carry what a recomp needs: Resolution and MS Anti-Aliasing (high resolution), Framerate
-// (interpolation to the display's rate) and Aspect Ratio and HUD Placement (widescreen). The General tab adds the
+// (interpolation to the display's rate) and Aspect Ratio and HUD Placement (widescreen), and this game's Bluer Skies,
+// the sky's shade blended with perspective as by most renderers rather than across the screen as by a console's, a
+// look players asked to choose, Off by default (mg::bluer_skies(), which backdrop.cpp reads). The General tab adds the
 // game's own options: Enhancements, the one switch for the changes to how the game looks that a console doesn't make,
 // On by default (mg::enhancements(); its description lists them, and a new one goes under it rather than an option
-// of its own), and Game Boy Golfers and Game Boy Golfers' Stats (disabled while the first is Original), which
-// us.toml's hooks in character select (func_8005CA48) read through mg_gb_golfers and mg_gb_golfers_setup, and
-// mg_gb_golfers_clubs works out the four golfers' shots once they are in. The Sound tab adds Ambient Volume, the
+// of its own, but for Bluer Skies), and Game Boy Golfers and Game Boy Golfers' Stats (disabled while the first is
+// Original), which us.toml's hooks in character select (func_8005CA48) read through mg_gb_golfers and
+// mg_gb_golfers_setup, and mg_gb_golfers_clubs works out the four golfers' shots once they are in. The Sound tab adds Ambient Volume, the
 // courses' animal calls (mg::ambient_volume(), which sound.cpp plays them at), 100% as on a console.
 
 #include <cstdint>
@@ -21,9 +23,15 @@ namespace {
     constexpr const char* gb_golfers_id = "gb_golfers";
     constexpr const char* gb_golfer_stats_id = "gb_golfer_stats";
     constexpr const char* ambient_volume_id = "ambient_volume";
+    constexpr const char* bluer_skies_id = "bluer_skies";
 
     enum class Enhancements : uint32_t {
         Original,
+        On,
+    };
+
+    enum class BluerSkies : uint32_t {
+        Off,
         On,
     };
 
@@ -128,6 +136,11 @@ bool mg::enhancements() {
     return std::get<uint32_t>(value) == static_cast<uint32_t>(Enhancements::On);
 }
 
+bool mg::bluer_skies() {
+    auto value = recompui::config::get_graphics_config().get_option_value(bluer_skies_id);
+    return std::get<uint32_t>(value) == static_cast<uint32_t>(BluerSkies::On);
+}
+
 double mg::ambient_volume() {
     return std::get<double>(recompui::config::get_sound_config().get_option_value(ambient_volume_id));
 }
@@ -178,7 +191,16 @@ void mg::init_config() {
     );
     general.add_option_disable_dependency(gb_golfer_stats_id, gb_golfers_id, GbGolfers::Original);
     recompui::config::create_controls_tab();
-    recompui::config::create_graphics_tab();
+    recomp::config::Config& graphics = recompui::config::create_graphics_tab();
+    graphics.add_enum_option(
+        bluer_skies_id,
+        "Bluer Skies",
+        "Draws the sky deep blue from overhead down to the far hills, blending its colours with perspective as most "
+        "renderers do. <recomp-color primary>Off</recomp-color> draws it as a console does, its blue paling toward "
+        "the horizon.",
+        {{BluerSkies::Off, "Off"}, {BluerSkies::On, "On"}},
+        BluerSkies::Off
+    );
     recomp::config::Config& sound = recompui::config::create_sound_tab();
     sound.add_percent_number_option(
         ambient_volume_id,

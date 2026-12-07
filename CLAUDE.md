@@ -43,7 +43,8 @@ This repo is the game: its recompilation, the patches over it, the desktop build
   Auto), plus modern enhancements: each an option with an Original value that plays as the console does, none
   changing how the game plays, but for what a console gets only through an accessory the recompilation lacks, made
   from the game's own data: the Game Boy Golfers option (`us.toml`). A change to how the game looks goes under the
-  General tab's one Enhancements option, On by default (`src/game/config.cpp`), not an option of its own. USA only.
+  General tab's one Enhancements option, On by default (`src/game/config.cpp`), not an option of its own, but for
+  Bluer Skies, a look players asked to choose, Off by default. USA only.
 - Code from any other Mario Golf project may be read for what it changes, but nothing that isn't the decomp's (MIT) or
   CC0 is copied.
 - Write for a stranger, in the present tense: nothing about a contributor's machine, servers, paths or accounts, and
@@ -167,7 +168,9 @@ This repo is the game: its recompilation, the patches over it, the desktop build
   RT64 blends a vertex's shade across a triangle linearly on the screen, as the RDP does, not with perspective
   (`runtime-patches/rt64-1-shade-across-the-screen.patch`, and `rt64-3` in the text RT64 builds D3D12's shaders from): the sky's three triangles run from overhead to the
   horizon, and with perspective their deep-blue overhead shade reached down to the far hills, where a console's sky is
-  pale.
+  pale. The Graphics tab's Bluer Skies (Off by default) brings that look back on every renderer: `src/game/backdrop.cpp`
+  draws each of the sky's triangles as 144 smaller ones, their shade worked out across the game's triangle in its own
+  space, as perspective has it.
 - **Testing.** `--boot` starts the game from the launcher's first frame once the ROM is stored, `--window <w>x<h>`
   sizes the window, and `--input <file>` plays port 1 from a script of timed button states (`main.cpp` says the
   format), for unattended runs. A swing is three presses of A: start, power, impact. `tools/frame_plan.txt` walks

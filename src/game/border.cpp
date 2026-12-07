@@ -64,7 +64,9 @@
 // grass and trees over the opening's sky, and on a hole a band at the window's top that smeared as the view moved. So
 // its G_VTX is pointed at a copy of the ten (in a buffer of this file's) whose near three are moved a tenth further
 // along the plane, away from their far partners (1, 2 and between them), their texture coordinates and colours with
-// them, so the sky's picture is the game's where it was and goes on above it, past the screen's top.
+// them, so the sky's picture is the game's where it was and goes on above it, past the screen's top. With Bluer Skies On,
+// backdrop.cpp draws the sky in smaller triangles of its own and moves the near edge the same way first, through
+// mg::reach_sky, so this finds no G_VTX of the sky's to move.
 //
 // nuGfxTaskStart sends each frame's display list, and us.toml hooks its start: mg_border_fill follows the list and the
 // lists it calls, in RAM (the game's and this program's buffers), while the game is in the opening (overlay 7 loaded;

@@ -57,6 +57,17 @@
 // coordinates wrap the clouds slide the short way, as they look, not across the sky in one frame. Whatever the aspect
 // ratio.
 //
+// And with the Graphics tab's Bluer Skies On (mg::bluer_skies()), the sky is drawn deep blue down to the far hills, as
+// a renderer blending its shade with perspective drew it (issue 237). Each of its three triangles runs from overhead,
+// deep blue, to the horizon, pale, and the shade is blended across each on the screen, as the RDP does
+// (runtime-patches' rt64-1 and rt64-3), so the pale reaches high up the screen. cut_sky draws each triangle instead as
+// SKY_CUTS by SKY_CUTS smaller ones from a buffer of this file's (SKY_BASE), their corners' places, texture coordinates
+// and shades worked out across the game's triangle in its own space: blended across each small one on the screen, the
+// shade comes within a little of a perspective blend's, on Direct3D 12, Vulkan and the page alike. The sky's G_VTX is
+// replaced by a branch to the buffer, which ends with a branch back past its triangles. border.cpp moves the sky's
+// near edge past the screen's top where the course fills the picture, on a G_VTX of the sky's ten vertices that it no
+// longer finds then, so cut_sky moves it the same way first (mg::reach_sky). Off, the sky is drawn as the game draws it.
+//
 // And the light is put where the sun is, to a thirty-second of a pixel, not on the whole pixel the game truncates it
 // to. func_8008FF20 works out the sun's place on the screen as floats (at 0x800C5F24 and 0x800C5F2C, one of each per
 // view), x from the camera's turn, and draws the light around their truncation. Every console pixel is several of a
@@ -96,6 +107,7 @@
 
 #define F3DEX_GBI_2
 #include "rt64_extended_gbi.h"
+#include "mg.h"
 
 float mg_wide_scale();
 
@@ -118,6 +130,16 @@ constexpr uint32_t SKY_VERTICES[2] = { 0x800C69C0, 0x800C6A60 };
 constexpr uint32_t SKY_GROUP_ID = 0x4D47534B;
 // The cloud texture's period, in texels (its tile's mask), in the quarter texels gEXSetTexcoordWrapPoint takes.
 constexpr uint32_t SKY_WRAP = 64 * 4;
+
+// Bluer Skies: each of the sky's triangles is drawn as SKY_CUTS by SKY_CUTS smaller ones, from a buffer of this file's
+// (SKY_BASE) a draw, two draws a frame, and enough for the frames the renderer may still read. A strip of the
+// triangles is loaded at a time, at most SKY_CUTS * 2 + 1 vertices, within F3DEX2's 32.
+constexpr int SKY_CUTS = 12;
+constexpr uint32_t SKY_COUNT = 10;
+constexpr uint32_t SKY_BASE = 0x80600000;
+constexpr uint32_t SKY_SIZE = 0x4000;
+constexpr uint32_t SKY_BUFFERS = 16;
+constexpr uint32_t VERTEX_BYTES = 16;
 
 // The display list's head, which the game's drawing functions advance (the decomp's data at 0x801B93DC).
 constexpr uint32_t MG_GFX_HEAD = 0x801B93DC;
@@ -170,6 +192,7 @@ bool g_open = false;
 bool g_full = true;
 uint32_t g_next_buffer = 0;
 uint32_t g_next_strip = 0;
+uint32_t g_next_sky = 0;
 // The sun's light rectangles place_suns() found in this call, which widen() draws stretched whether or not they reach
 // past the scissor.
 uint32_t g_sun_rects[MAX_RECTS];
@@ -465,6 +488,124 @@ bool full_scissor(uint32_t addr) {
     return true;
 }
 
+// Bluer Skies: the sky's G_VTX at vtx, its pipe syncs up to tris and its triangles up to after drawn from a buffer of
+// this file's, each triangle as SKY_CUTS * SKY_CUTS smaller ones, their places, texture coordinates and shades
+// interpolated across the game's triangle in its own space, as a renderer blending with perspective has them, and the
+// near edge moved as border.cpp moves it (mg::reach_sky), since it finds no G_VTX of the sky's here. The buffer's
+// address, which the G_VTX is to branch to, or 0 where the draw isn't the sky's ten vertices or didn't fit.
+uint32_t cut_sky(uint32_t vtx, uint32_t tris, uint32_t after) {
+    uint32_t w0 = rd_w(vtx);
+    uint32_t count = (w0 >> 12) & 0xFF, first = ((w0 >> 1) & 0x7F) - count;
+    if (count != SKY_COUNT || first != 0) {
+        return 0;
+    }
+    uint32_t from = 0x80000000u | (rd_w(vtx + 4) & 0x1FFFFFFF);
+    mg::SkyVertex v[SKY_COUNT];
+    for (uint32_t i = 0; i < SKY_COUNT; i++) {
+        v[i] = mg::read_sky_vertex(g_rdram, from + i * VERTEX_BYTES);
+    }
+    mg::reach_sky(g_rdram, v);
+
+    // The game's triangles, by their vertices' indices (F3DEX2 sends each doubled; G_QUAD as two triangles, as G_TRI2).
+    int tri[16][3];
+    int tri_count = 0;
+    for (uint32_t a = tris; a < after; a += 8) {
+        uint32_t words[2] = { rd_w(a), rd_w(a + 4) };
+        int n = (words[0] >> 24) == G_TRI1 ? 1 : 2;
+        for (int k = 0; k < n; k++) {
+            if (tri_count == 16) {
+                return 0;
+            }
+            for (int e = 0; e < 3; e++) {
+                uint32_t index = ((words[k] >> (16 - 8 * e)) & 0xFF) / 2;
+                if (index >= SKY_COUNT) {
+                    return 0;
+                }
+                tri[tri_count][e] = int(index);
+            }
+            tri_count++;
+        }
+    }
+
+    uint32_t buffer = SKY_BASE + SKY_SIZE * g_next_sky;
+    g_next_sky = (g_next_sky + 1) % SKY_BUFFERS;
+    // The commands first, then the vertices they load.
+    constexpr int strips = SKY_CUTS;
+    uint32_t commands = (tris - vtx) / 8; // its pipe syncs, and the branch back
+    for (int t = 0; t < tri_count; t++) {
+        for (int j = 0; j < strips; j++) {
+            commands += 1 + (SKY_CUTS - j);
+        }
+    }
+    uint32_t vertices = buffer + commands * 8;
+    Writer out{ buffer, vertices };
+    uint32_t next_vertex = vertices;
+    for (uint32_t a = vtx + 8; a < tris; a += 8) {
+        out.put(rd_w(a), rd_w(a + 4));
+    }
+    auto point = [&](const mg::SkyVertex& p, const mg::SkyVertex& q, const mg::SkyVertex& r, int i, int j) {
+        float u = float(i) / SKY_CUTS, w = float(j) / SKY_CUTS;
+        auto at = [&](int32_t a, int32_t b, int32_t c) {
+            float x = a + (b - a) * u + (c - a) * w;
+            return int32_t(std::lround(x));
+        };
+        mg::SkyVertex o = p;
+        o.x = at(p.x, q.x, r.x);
+        o.y = at(p.y, q.y, r.y);
+        o.z = at(p.z, q.z, r.z);
+        o.s = at(p.s, q.s, r.s);
+        o.t = at(p.t, q.t, r.t);
+        for (int k = 0; k < 4; k++) {
+            o.c[k] = std::clamp(at(p.c[k], q.c[k], r.c[k]), 0, 255);
+        }
+        return o;
+    };
+    for (int t = 0; t < tri_count; t++) {
+        const mg::SkyVertex &p = v[tri[t][0]], &q = v[tri[t][1]], &r = v[tri[t][2]];
+        // Strip j: row j's points (i from 0 to SKY_CUTS - j) and row j + 1's after them.
+        for (int j = 0; j < strips; j++) {
+            int row = SKY_CUTS - j + 1, loaded = row * 2 - 1;
+            if (next_vertex + loaded * VERTEX_BYTES > buffer + SKY_SIZE) {
+                return 0;
+            }
+            out.put((uint32_t(G_VTX) << 24) | (uint32_t(loaded) << 12) | (uint32_t(loaded) << 1),
+                    next_vertex & 0x1FFFFFFF);
+            for (int i = 0; i < row; i++) {
+                mg::write_sky_vertex(g_rdram, next_vertex, point(p, q, r, i, j));
+                next_vertex += VERTEX_BYTES;
+            }
+            for (int i = 0; i < row - 1; i++) {
+                mg::write_sky_vertex(g_rdram, next_vertex, point(p, q, r, i, j + 1));
+                next_vertex += VERTEX_BYTES;
+            }
+            // Row j's point i is i, row j + 1's is row + i: the triangles pointing as the game's, then those between.
+            uint32_t pending = 0;
+            bool have = false;
+            auto emit = [&](int a, int b, int c) {
+                uint32_t word = (uint32_t(a * 2) << 16) | (uint32_t(b * 2) << 8) | uint32_t(c * 2);
+                if (have) {
+                    out.put((uint32_t(G_TRI2) << 24) | pending, word);
+                    have = false;
+                } else {
+                    pending = word;
+                    have = true;
+                }
+            };
+            for (int i = 0; i < row - 1; i++) {
+                emit(i, i + 1, row + i);
+            }
+            for (int i = 0; i < row - 2; i++) {
+                emit(i + 1, row + i + 1, row + i);
+            }
+            if (have) {
+                out.put((uint32_t(G_TRI1) << 24) | pending, 0);
+            }
+        }
+    }
+    out.put((uint32_t(G_DL) << 24) | (G_DL_NOPUSH << 16), after & 0x1FFFFFFF);
+    return out.ok ? buffer : 0;
+}
+
 // The sky's draw between start and end (its modelview matrix, the G_VTX of its vertices and its triangles) put in a
 // matrix group whose texture coordinates RT64 interpolates. False if it isn't there or a buffer didn't fit.
 bool tag_sky(uint32_t start, uint32_t end) {
@@ -530,6 +671,13 @@ bool tag_sky(uint32_t start, uint32_t end) {
         close.put((uint32_t(G_DL) << 24) | (G_DL_NOPUSH << 16), (after + 8) & 0x1FFFFFFF);
         if (!open.ok || !close.ok) {
             return false;
+        }
+        if (mg::bluer_skies()) {
+            uint32_t cut = cut_sky(vtx, tris, after);
+            if (cut != 0) {
+                wr_w(vtx, (uint32_t(G_DL) << 24) | (G_DL_NOPUSH << 16));
+                wr_w(vtx + 4, cut & 0x1FFFFFFF);
+            }
         }
         wr_w(mtx, (uint32_t(G_DL) << 24) | (G_DL_NOPUSH << 16));
         wr_w(mtx + 4, buffer & 0x1FFFFFFF);
