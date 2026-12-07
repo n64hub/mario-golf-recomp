@@ -1,0 +1,139 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1d6c119..f8c5d2f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -47,6 +47,7 @@ option(RT64_SUBPIXEL_TEXRECTS "Draw a texrect that samples a texture in 1 or 2 c
+ option(RT64_RECT_OWN_PIXEL_GRID "Step a texrect's texture a native pixel at a time from the rect's own left and top edges, each native pixel as wide as the rect is drawn, not on the screen's grid of native pixels as wide as they are tall, so that a rect drawn stretched (one that spans the scissor's width in a picture RT64 draws wider than 4:3) or off that grid samples no texel before its first, which a wrapped tile reads from its other side: a line at each tile's left edge (always on with Emscripten)" OFF)
+ option(RT64_UPSCALED_RECT_LAST_TEXEL "Keep a texrect drawn upscaled (Upscale 2D: a scaled one under Scaled Only, every one under All) to the texels the RDP samples, from its first pixel's to its last's, so that the part of its last native pixel drawn at a high resolution doesn't step on into the texels the rect's texcoords reach past its last pixel's: a game that shrinks a picture by stepping a rect over more texels a pixel reaches the next picture on its texture page there, a line along the rect's right or bottom edge (always on with Emscripten)" OFF)
+ option(RT64_EXPAND_SCREEN_VERTICES "Scale the screen x a game writes into a vertex itself (G_MODIFYVTX's XYSCREEN) toward its viewport's centre as its projection's x is scaled for a picture RT64 draws wider than 4:3 (Aspect Ratio Expand), so that a game that projects its own geometry draws it where its projected models and its 2D are, not stretched across the picture (always on with Emscripten)" OFF)
++option(RT64_PRESENT_SLOTS "Pace the presents RT64 makes between a game's frames (Framerate Display, Manual above the game's rate) on a fixed timeline, each one a period after the last one's slot and not after the moment it went out, so what a present costs isn't added to every period and a game frame isn't cut short by the next one's (always on with Emscripten)" OFF)
+ 
+ if (NOT ${RT64_STATIC})
+     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+@@ -649,6 +650,9 @@ endif()
+ if (RT64_EXPAND_SCREEN_VERTICES OR RT64_WGSL)
+     target_compile_definitions(rt64 PRIVATE RT64_EXPAND_SCREEN_VERTICES=1)
+ endif()
++if (RT64_PRESENT_SLOTS OR RT64_WGSL)
++    target_compile_definitions(rt64 PRIVATE RT64_PRESENT_SLOTS=1)
++endif()
+ if (RT64_INTERPOLATE_SCREEN_VERTICES OR RT64_WGSL)
+     target_compile_definitions(rt64 PRIVATE RT64_INTERPOLATE_SCREEN_VERTICES=1)
+ endif()
+diff --git a/src/hle/rt64_present_queue.cpp b/src/hle/rt64_present_queue.cpp
+index e244d4c..611261f 100644
+--- a/src/hle/rt64_present_queue.cpp
++++ b/src/hle/rt64_present_queue.cpp
+@@ -4,6 +4,12 @@
+ 
+ #include "rt64_present_queue.h"
+ 
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++#include <cstring>
++
+ #include "common/rt64_thread.h"
+ #include "rhi/rt64_render_hooks.h"
+ 
+@@ -532,12 +538,28 @@ namespace RT64 {
+             if (presentFrame && swapChainValid) {
+                 // Wait until the approximate time the next present should be at the current intended rate.
+                 if ((presentTimestamp != Timestamp()) && (targetRate > 0) && (targetRate > viOriginalRate)) {
+-#               if defined(__EMSCRIPTEN__)
++#               if RT64_PRESENT_SLOTS
++                    static const char *paceMode = getenv("RT64_PACE");
++                    static const int64_t paceMarginUs = getenv("RT64_PACE_MARGIN_US") ? atoll(getenv("RT64_PACE_MARGIN_US")) : 1500;
++                    if ((paceMode != nullptr) && (strcmp(paceMode, "old") == 0)) {
++                        Timer::preciseSleepUntil(presentTimestamp + std::chrono::nanoseconds(1'000'000'000 / targetRate));
++                    }
++                    else if ((paceMode != nullptr) && (strcmp(paceMode, "wait") == 0)) {
++                    }
++                    else if ((paceMode != nullptr) && (strcmp(paceMode, "margin") == 0)) {
++                        const int64_t periodNs = 1'000'000'000 / targetRate;
++                        const int64_t marginNs = presentWaitEnabled ? std::min(paceMarginUs * 1000, periodNs / 4) : 0;
++                        Timer::preciseSleepUntil(presentTimestamp + std::chrono::nanoseconds(periodNs - marginNs));
++                    }
++                    else {
+                     // On a fixed timeline: each present's slot is one period after the last one's, not after the moment
+                     // it went out, so the time spent past a slot (the sleep waking on the browser's timer, wait()'s trip
+-                    // to the page's thread) isn't added to every period. In Chrome the pages of games below the
+-                    // display's rate presented every 18 ms, 55.6 a second, where those at its rate, which never sleep
+-                    // here, presented 60. A present a whole period past its slot or more starts the slots from itself.
++                    // to the page's thread, the present itself) isn't added to every period. In Chrome the pages of
++                    // games below the display's rate presented every 18 ms, 55.6 a second, where those at its rate,
++                    // which never sleep here, presented 60. On the desktop, Direct3D 12 at 120 Hz presented a 30 fps
++                    // game 110 times a second, and a third of its game frames got 3 presents of the 4 asked, the next
++                    // game frame's taking over the last. A present a whole period past its slot or more starts the
++                    // slots from itself.
+                     // Where the swap chain learns of the display's frames as they come (WebGPU), it sleeps: until a
+                     // frame where timed waits end late, else until the slot, woken by the frames and spun from the last
+                     // (plume-web e16e003: this thread's 100 us sleeps in Chrome now and then took a tick).
+@@ -550,20 +572,25 @@ namespace RT64 {
+                     const bool slotAhead = presentStats && (presentSlot > Timer::current());
+                     {
+                         PhaseTimer phaseTimer(this, PhaseSleep);
++#                   if defined(__EMSCRIPTEN__)
+                         if (!ext.swapChain->sleepUntil(std::chrono::steady_clock::now() + (presentSlot - Timer::current()))) {
+                             Timer::preciseSleepUntil(presentSlot);
+                         }
++#                   else
++                        Timer::preciseSleepUntil(presentSlot);
++#                   endif
+                     }
+ 
+                     // Only a sleep that had a slot to wait for woke past it: one already past (after a stall) didn't sleep.
+                     if (slotAhead) {
+                         busyLateMicro += std::max(Timer::deltaMicroseconds(presentSlot, Timer::current()), int64_t(0));
+                     }
++                    }
+ #               else
+                     Timer::preciseSleepUntil(presentTimestamp + std::chrono::nanoseconds(1'000'000'000 / targetRate));
+ #               endif
+                 }
+-#           if defined(__EMSCRIPTEN__)
++#           if RT64_PRESENT_SLOTS
+                 else {
+                     presentSlot = Timestamp();
+                 }
+@@ -579,6 +606,39 @@ namespace RT64 {
+                 pacingShown++;
+ #           endif
+                 presentTimestamp = Timer::current();
++                {
++                    static const bool paceLog = (getenv("RT64_PACE_LOG") != nullptr);
++                    static std::vector<int64_t> paceGaps;
++                    static Timestamp paceLast, paceStart;
++                    if (paceLog) {
++                        if (paceLast != Timestamp()) {
++                            paceGaps.push_back(Timer::deltaMicroseconds(paceLast, presentTimestamp));
++                        }
++                        else {
++                            paceStart = presentTimestamp;
++                        }
++
++                        paceLast = presentTimestamp;
++                        const int64_t spanUs = Timer::deltaMicroseconds(paceStart, presentTimestamp);
++                        if ((spanUs >= 5'000'000) && !paceGaps.empty()) {
++                            std::vector<int64_t> sorted = paceGaps;
++                            std::sort(sorted.begin(), sorted.end());
++                            const int64_t periodUs = (targetRate > 0) ? (1'000'000 / targetRate) : 0;
++                            size_t over = 0;
++                            for (int64_t g : sorted) {
++                                over += (g > (periodUs * 3 / 2)) ? 1 : 0;
++                            }
++
++                            fprintf(stderr, "PACE rate %u presents %zu in %.3f s = %.2f/s gap us p1 %lld p5 %lld p50 %lld p95 %lld p99 %lld max %lld over1.5T %zu\n",
++                                targetRate, sorted.size(), spanUs / 1e6, sorted.size() * 1e6 / spanUs,
++                                (long long)sorted[sorted.size() / 100], (long long)sorted[sorted.size() / 20], (long long)sorted[sorted.size() / 2],
++                                (long long)sorted[sorted.size() * 95 / 100], (long long)sorted[sorted.size() * 99 / 100], (long long)sorted.back(), over);
++                            fflush(stderr);
++                            paceGaps.clear();
++                            paceStart = presentTimestamp;
++                        }
++                    }
++                }
+                 PhaseTimer phaseTimer(this, PhasePresent);
+                 swapChainValid = ext.swapChain->present(swapChainIndex, &waitSemaphore, 1);
+                 presentProfiler.logAndRestart();

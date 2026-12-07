@@ -139,6 +139,7 @@ set(RT64_SUBPIXEL_TEXRECTS ON)
 # drew its rectangle squeezed into the map's middle, and he sampled black bands at its sides on his hair, his cap's
 # brim and his edges (issue 108). The game sets no scissor past the screen's, so the screen draws as before.
 set(RT64_SCISSOR_INSIDE_FRAMEBUFFER ON)
+set(RT64_PRESENT_SLOTS ON)
 # The game reads and writes through a TLB-mapped window at 0x02000000 (src/game/tlb.cpp), which the runtime backs with
 # memory of its own: on the web the window RECOMP_KUSEG_WINDOW places after RDRAM (N64Recomp's recomp.h). Defined for
 # every target, the runtime's too, so that each maps KUSEG the same way.
